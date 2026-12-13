@@ -1,0 +1,317 @@
+"""The interleaving experiment: train transformers on interleaved MRRXOR generators, read every generator's belief from the
+final-layer residual stream, and do the same with the null model.
+
+    uv run python -m experiments.interleaving list
+    uv run python -m experiments.interleaving train big-run n3-lambda-0-width-128-rope
+    uv run python -m experiments.interleaving readout big-run n3-lambda-0-width-128-rope --last
+    uv run python -m experiments.interleaving null-model
+
+Training: batch b is drawn from seed b. On one GPU, 100k steps took about two hours and 300k about five.
+
+Readout: the sequences are in the fixed order, whatever λ the model was trained on. The input positions are grouped by
+which generator comes next: class c holds the positions N r + c of rounds r = 1, ..., 31, at which the model has read the
+rounds before r and generators 0, ..., c-1 of round r. Every class gets its own probes (belief_readability/probes.py):
+    shared         one map for the class's 31 positions (Artemy Kolchinsky's probe)
+    per position   one map for each of its 31 positions; only for the last snapshot
+Every snapshot is read, or with --last the last one only; snapshots already read are skipped. Writes
+results/interleaving/<schedule>/<condition>/step_<step>.json: a list of rows {readout_strength (the λ the model is told),
+position_class, generator, can_emit_next, probe, r_squared}.
+
+Null model: the same readout of the null model at λ = 0.1, its attention computed from fixed-order histories. Writes
+results/null_model/interleaving.json: {probe: [seed][generator that comes next][generator read]}.
+"""
+
+import argparse
+import json
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+from transformer_lens import HookedTransformer
+
+from belief_readability.null_model.null_model import (
+    HISTORIES,
+    HISTORY_SEED,
+    SEEDS,
+    NullModel,
+    alternatives_by_generator,
+    random_network,
+)
+from belief_readability.probes import (
+    Hooks,
+    activations,
+    least_squares_probe_r_squared,
+    positions_before,
+    shared_probe_r_squared,
+    shared_probe_test_mask,
+)
+from belief_readability.processes.interleaving import (
+    EPSILON,
+    ROUNDS,
+    Interleaving,
+    bits_seen,
+    can_emit_next,
+    exact_next_token,
+    exact_next_token_of_inputs,
+    fixed_order_sequences,
+    generator_beliefs,
+    model_inputs,
+    sample_sequences,
+)
+from belief_readability.settings import (
+    BATCH_SIZE,
+    EVALUATION_SEED,
+    EVALUATION_SEQUENCES,
+    FINAL_RESIDUAL_STREAM,
+    RESULTS_DIRECTORY,
+    RUNS_DIRECTORY,
+    SEED,
+)
+from belief_readability.training import (
+    Schedule,
+    TrainingTask,
+    choose_device,
+    load_model,
+    log_spaced_steps,
+    train,
+    transformer_config,
+)
+
+# 100k steps: λ = 0, 0.001, 0.01, 0.1 with rotary and learned positions (width 128), λ = 0 and 0.1 at widths 64 and 256,
+# and the announced model. 300k steps: λ = 0.1 at several widths, λ = 0.03 and 0.05.
+SCHEDULES = {
+    "big-run": Schedule(
+        steps=100_000,
+        cooldown_steps=10_000,
+        evaluation_steps=[0] + log_spaced_steps(100_000, 100),
+        snapshot_steps=[0] + log_spaced_steps(100_000, 30),
+    ),
+    "big-run-long": Schedule(
+        steps=300_000,
+        cooldown_steps=30_000,
+        evaluation_steps=[0] + log_spaced_steps(300_000, 150),
+        snapshot_steps=sorted({0} | set(log_spaced_steps(300_000, 30)) | set(range(100_000, 300_001, 25_000))),
+    ),
+}
+
+READOUT_SEQUENCES = 8192
+READOUT_SEED = 0
+FIRST_READOUT_ROUND = 1  # the first round (0) is left out: at its start nothing is known yet
+
+SHARED_PROBE = "shared"
+PER_POSITION_PROBE = "per position"
+
+
+@dataclass(frozen=True)
+class Condition(Interleaving):
+    """One trained model: the process it is trained on, its width and its kind of positions."""
+    width: int = 128
+    rotary_positions: bool = True
+
+    @property
+    def name(self) -> str:
+        """E.g. "n3-lambda-0.01-width-128-rope", "n6-lambda-0-width-128-learned", "n3-announced-width-128-rope"."""
+        strength_part = "announced" if self.announced else f"lambda-{self.strength:g}"
+        positions_part = "rope" if self.rotary_positions else "learned"
+        return f"n{self.number_of_generators}-{strength_part}-width-{self.width}-{positions_part}"
+
+    @property
+    def model_config(self) -> dict:
+        return transformer_config(self.width, self.sequence_length, self.vocabulary_size, self.rotary_positions)
+
+
+NULL_MODEL_CONDITION = Condition(number_of_generators=3, strength=0.1)  # the null model of the interleaving figure
+
+
+def conditions_of(schedule_name: str) -> list[Condition]:
+    """The models trained with a schedule: 25 for "big-run", 9 for "big-run-long"."""
+    if schedule_name == "big-run-long":
+        conditions = [Condition(3, 0.1, width) for width in [64, 128, 256]]
+        conditions += [Condition(6, 0.1, width) for width in [128, 256]]
+        for number_of_generators in [3, 6]:
+            for strength in [0.03, 0.05]:
+                conditions.append(Condition(number_of_generators, strength))
+        return conditions
+    conditions = []
+    for number_of_generators in [3, 6]:
+        for strength in [0.0, 0.001, 0.01, 0.1]:
+            for rotary_positions in [True, False]:
+                conditions.append(Condition(number_of_generators, strength, 128, rotary_positions))
+    for width in [64, 256]:
+        for number_of_generators in [3, 6]:
+            for strength in [0.0, 0.1]:
+                conditions.append(Condition(number_of_generators, strength, width))
+    conditions.append(Condition(3, None))
+    return conditions
+
+
+def condition_named(schedule_name: str, condition_name: str) -> Condition:
+    by_name = {condition.name: condition for condition in conditions_of(schedule_name)}
+    return by_name[condition_name]
+
+
+def run_directory_of(schedule_name: str, condition: Condition) -> Path:
+    return RUNS_DIRECTORY / schedule_name / condition.name / f"seed-{SEED}"
+
+
+def readouts_directory_of(schedule_name: str, condition: Condition) -> Path:
+    return RESULTS_DIRECTORY / "interleaving" / schedule_name / condition.name
+
+
+def task_of(schedule_name: str, condition: Condition) -> TrainingTask:
+    def batch(step: int) -> tuple[np.ndarray, np.ndarray]:
+        tokens, strengths = sample_sequences(condition, BATCH_SIZE, step)
+        return model_inputs(condition, tokens, strengths), tokens
+
+    evaluation_tokens, evaluation_strengths = sample_sequences(condition, EVALUATION_SEQUENCES, EVALUATION_SEED)
+    return TrainingTask(
+        run_directory=run_directory_of(schedule_name, condition),
+        model_config=condition.model_config,
+        schedule=SCHEDULES[schedule_name],
+        batch=batch,
+        evaluation_inputs=model_inputs(condition, evaluation_tokens, evaluation_strengths),
+        evaluation_exact=exact_next_token(condition, evaluation_tokens, evaluation_strengths),
+        description={"condition": condition.name, "epsilon": EPSILON, "rounds": ROUNDS},
+    )
+
+
+class ReadoutData:
+    """The readout sequences of a condition: its model inputs {λ the model is told: inputs}, the positions of every
+    class, and every generator's belief there, beliefs[position class][generator] [sequence, position, state]."""
+
+    def __init__(self, condition: Condition):
+        self.number_of_generators = condition.number_of_generators
+        tokens = fixed_order_sequences(self.number_of_generators, READOUT_SEQUENCES, READOUT_SEED)
+        self.inputs = {}
+        for strength in condition.told_strengths:
+            self.inputs[strength] = model_inputs(condition, tokens, np.full(READOUT_SEQUENCES, strength))
+        beliefs_after_bits = generator_beliefs(tokens, self.number_of_generators)
+        self.positions = []
+        self.beliefs = []
+        for position_class in range(self.number_of_generators):
+            positions = positions_before(position_class, self.number_of_generators, FIRST_READOUT_ROUND,
+                                         condition.sequence_length)
+            beliefs = []
+            for generator in range(self.number_of_generators):
+                seen = bits_seen(positions, generator, self.number_of_generators)
+                beliefs.append(beliefs_after_bits[generator][:, seen])
+            self.positions.append(positions)
+            self.beliefs.append(beliefs)
+        self.is_test_sequence = shared_probe_test_mask(READOUT_SEQUENCES)
+        self.fitting_sequences = np.flatnonzero(~self.is_test_sequence.numpy())
+        self.test_sequences = np.flatnonzero(self.is_test_sequence.numpy())
+
+
+def readout_grid(model: HookedTransformer, data: ReadoutData, strength: float, probe: str, device: str,
+                 hooks_of_sequences: Callable[[slice], Hooks] | None = None) -> np.ndarray:
+    """R² [position class = the generator that comes next, generator whose belief is read]. strength: the λ the model
+    is told; hooks_of_sequences: see probes.activations (only the null model needs it)."""
+    number_of_generators = data.number_of_generators
+    grid = np.empty((number_of_generators, number_of_generators))
+    for position_class in range(number_of_generators):
+        features = activations(model, data.inputs[strength], FINAL_RESIDUAL_STREAM, data.positions[position_class],
+                               device, hooks_of_sequences)
+        beliefs = data.beliefs[position_class]
+        if probe == SHARED_PROBE:
+            targets = {str(generator): belief for generator, belief in enumerate(beliefs)}
+            scores = shared_probe_r_squared(features, targets, data.is_test_sequence)
+            grid[position_class] = [scores[str(generator)] for generator in range(number_of_generators)]
+        else:
+            for generator, belief in enumerate(beliefs):
+                grid[position_class, generator] = least_squares_probe_r_squared(
+                    features, belief, data.fitting_sequences, data.test_sequences, map_per_position=True)
+    return grid
+
+
+def readout_rows(model: HookedTransformer, data: ReadoutData, probes: list[str], device: str) -> list[dict]:
+    rows = []
+    for strength in data.inputs:
+        for probe in probes:
+            grid = readout_grid(model, data, strength, probe, device)
+            for position_class in range(data.number_of_generators):
+                for generator in range(data.number_of_generators):
+                    rows.append({"readout_strength": strength, "position_class": position_class,
+                                 "generator": generator,
+                                 "can_emit_next": can_emit_next(position_class, generator, strength),
+                                 "probe": probe, "r_squared": float(grid[position_class, generator])})
+    return rows
+
+
+def read_snapshots(schedule_name: str, condition: Condition, last_only: bool) -> None:
+    schedule = SCHEDULES[schedule_name]
+    device = choose_device()
+    data = ReadoutData(condition)
+    readouts_directory = readouts_directory_of(schedule_name, condition)
+    readouts_directory.mkdir(parents=True, exist_ok=True)
+    snapshots = run_directory_of(schedule_name, condition) / "snapshots"
+    steps = [schedule.steps] if last_only else schedule.snapshot_steps
+    for step in steps:
+        path = readouts_directory / f"step_{step:06d}.json"
+        if path.exists():
+            continue
+        probes = [SHARED_PROBE, PER_POSITION_PROBE] if step == schedule.steps else [SHARED_PROBE]
+        model = load_model(condition.model_config, snapshots, step, device)
+        path.write_text(json.dumps(readout_rows(model, data, probes, device), indent=1))
+        print(f"{condition.name}: step {step} read", flush=True)
+
+
+def null_model_of(condition: Condition) -> NullModel:
+    """From histories in the fixed order. Every token's alternative is the other bit of its generator."""
+    def next_token_of(inputs: np.ndarray) -> np.ndarray:
+        return exact_next_token_of_inputs(condition, inputs)
+
+    tokens = fixed_order_sequences(condition.number_of_generators, HISTORIES, HISTORY_SEED)
+    histories = model_inputs(condition, tokens, np.full(HISTORIES, condition.strength))
+    letters = [[2 * generator, 2 * generator + 1] for generator in range(condition.number_of_generators)]
+    alternatives = alternatives_by_generator(letters, condition.vocabulary_size)
+    return NullModel(histories, next_token_of, alternatives)
+
+
+def read_null_model() -> None:
+    condition = NULL_MODEL_CONDITION
+    device = choose_device()
+    null_model = null_model_of(condition)
+    data = ReadoutData(condition)
+    predictions = null_model.predictions(data.inputs[condition.strength])
+    results = {SHARED_PROBE: [], PER_POSITION_PROBE: []}
+    for seed in SEEDS:
+        network = random_network(condition.model_config, seed, device)
+        hooks = null_model.hooks(network, seed, predictions, device)
+        for probe in [SHARED_PROBE, PER_POSITION_PROBE]:
+            grid = readout_grid(network, data, condition.strength, probe, device, hooks)
+            results[probe].append(grid.tolist())
+        print(f"null model, seed {seed}: read", flush=True)
+    path = RESULTS_DIRECTORY / "null_model" / "interleaving.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(results, indent=1))
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("list", help="print every schedule and condition")
+    commands.add_parser("null-model")
+    for command in ["train", "readout"]:
+        command_parser = commands.add_parser(command)
+        command_parser.add_argument("schedule", choices=list(SCHEDULES))
+        command_parser.add_argument("condition")
+        if command == "readout":
+            command_parser.add_argument("--last", action="store_true", help="only the last snapshot")
+    arguments = parser.parse_args()
+    if arguments.command == "list":
+        for schedule_name in SCHEDULES:
+            for condition in conditions_of(schedule_name):
+                print(schedule_name, condition.name)
+    elif arguments.command == "null-model":
+        read_null_model()
+    else:
+        condition = condition_named(arguments.schedule, arguments.condition)
+        if arguments.command == "train":
+            train(task_of(arguments.schedule, condition), choose_device())
+        else:
+            read_snapshots(arguments.schedule, condition, arguments.last)
+
+
+if __name__ == "__main__":
+    main()

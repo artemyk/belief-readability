@@ -1,0 +1,24 @@
+Code and ideas by others in this repository
+
+
+1. belief-state, by Artemy Kolchinsky
+   https://github.com/artemyk/belief-state, commit c7bf1d4
+   MIT License, Copyright (c) 2026 Artemy Kolchinsky
+
+   Copied unchanged, with its license text:
+       belief_readability/third_party/belief_state/model.py
+       belief_readability/third_party/belief_state/mrrxor.py      the MRRXOR process and its exact beliefs
+       belief_readability/third_party/belief_state/probing.py     the shared probe
+       belief_readability/third_party/belief_state/LICENSE
+
+
+2. The null model, by Artemy Kolchinsky
+   The model is Artemy's. belief_readability/null_model is our implementation of his description; no code was copied.
+
+
+3. factored-reps, the code of "Transformers learn factored representations"
+   https://github.com/Astera-org/factored-reps, commit 1dd7a8e
+
+   That repository has no license. No code was copied from it, and nothing here imports it.
+   One idea follows it: in belief_readability/processes/agents.py the parameters of an agent's Mess3 are picked by
+   the symbol the agent reads. The code for this is our own.

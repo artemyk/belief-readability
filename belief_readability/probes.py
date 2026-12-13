@@ -1,0 +1,206 @@
+"""The activations of a trained model and the linear probes: an affine map from the residual stream to an exact belief,
+fitted on 80% of the sequences and scored by its R² on the other 20%.
+
+    shared probe         one map for all positions, ridge penalty chosen by leaving out one position at a time
+                         (Artemy Kolchinsky's probing.py)
+    affine probe         one map for all positions, least squares with a tiny fixed ridge penalty
+    per-position probe   one such least-squares map for every position, one R² over all positions together
+
+R² = 1 - (sum of squared errors) / (sum of squared deviations of the test beliefs from their mean), both summed over the
+belief's coordinates (held_out_r_squared). The shared probe is scored by weighted_r2 in probing.py: the same formula, with
+a rounding of its own.
+"""
+
+from collections.abc import Callable
+
+import numpy as np
+import torch
+from einops import rearrange
+from transformer_lens import HookedTransformer
+
+from belief_readability.settings import FINAL_RESIDUAL_STREAM
+from belief_readability.third_party.belief_state import probing
+
+RIDGE_PENALTY = 1e-8  # of the least-squares maps, as a fraction of the features' mean variance
+CONSTANT_BELIEF_TOLERANCE = 1e-9  # R² is undefined if the test beliefs deviate less than this from their mean
+PROBE_SPLIT_SEED = 0
+PROBE_TEST_FRACTION = 0.2
+VARIANCE_SHARE = 0.95  # of the residual stream that "directions used" counts
+FORWARD_CHUNK = 500  # sequences per forward pass
+
+Hooks = list[tuple[str, Callable]]  # (name of a TransformerLens hook, function)
+
+
+def activations(model: HookedTransformer, inputs: np.ndarray, hook_name: str, positions: np.ndarray, device: str,
+                hooks_of_sequences: Callable[[slice], Hooks] | None = None) -> np.ndarray:
+    """The activation `hook_name` at `positions`: [sequence, position, feature], float64. inputs [sequence, position].
+    hooks_of_sequences(slice of the sequences) -> the TransformerLens hooks to run those sequences with (the null model
+    replaces its attention and adds its injection this way); None for the model as it is."""
+    chunks = []
+    with torch.no_grad():
+        for start in range(0, len(inputs), FORWARD_CHUNK):
+            sequences = slice(start, start + FORWARD_CHUNK)
+            forward_hooks = [] if hooks_of_sequences is None else hooks_of_sequences(sequences)
+            with model.hooks(fwd_hooks=forward_hooks):
+                _, cache = model.run_with_cache(torch.tensor(inputs[sequences], device=device),
+                                                names_filter=hook_name)
+            chunks.append(cache[hook_name][:, positions].cpu().double().numpy())
+    return np.concatenate(chunks)
+
+
+def positions_before(generator: int, number_of_generators: int, first_round: int,
+                     number_of_positions: int) -> np.ndarray:
+    """In fixed-order sequences, the input positions from round first_round on at which `generator` comes next.
+    E.g. generator 1 of 3, from round 10, 120 positions -> 31, 34, ..., 118."""
+    return np.arange(number_of_generators * first_round + generator, number_of_positions, number_of_generators)
+
+
+def split_sequences(number_of_sequences: int) -> tuple[np.ndarray, np.ndarray]:
+    """(fitting sequence numbers, test sequence numbers): a random permutation cut in two, each part sorted.
+    E.g. 10 sequences -> 8 to fit and 2 to test, together 0, ..., 9 once each."""
+    random_generator = np.random.default_rng(PROBE_SPLIT_SEED)
+    shuffled = random_generator.permutation(number_of_sequences)
+    number_of_test_sequences = round(PROBE_TEST_FRACTION * number_of_sequences)
+    test_sequences = np.sort(shuffled[:number_of_test_sequences])
+    fitting_sequences = np.sort(shuffled[number_of_test_sequences:])
+    return fitting_sequences, test_sequences
+
+
+def fit_affine_map(features: np.ndarray, beliefs: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """features [sample, feature], beliefs [sample, state] -> feature_mean [feature], belief_mean [state] and weights
+    [feature, state] of the map beliefs ≈ belief_mean + (features - feature_mean) @ weights.
+
+    Least squares plus a penalty on the size of the weights: RIDGE_PENALTY times the features' mean variance. It is
+    tiny on purpose: it only removes directions without real variance, in which plain least squares would fit rounding
+    noise with huge weights."""
+    feature_mean = features.mean(axis=0)
+    belief_mean = beliefs.mean(axis=0)
+    centred_features = features - feature_mean
+    centred_beliefs = beliefs - belief_mean
+    gram = centred_features.T @ centred_features  # [feature, feature]
+    penalty = RIDGE_PENALTY * np.trace(gram) / len(gram)
+    weights = np.linalg.solve(gram + penalty * np.eye(len(gram)), centred_features.T @ centred_beliefs)
+    return feature_mean, belief_mean, weights
+
+
+def held_out_r_squared(test_beliefs: np.ndarray, predictions: np.ndarray) -> float | None:
+    """test_beliefs and predictions [sample, state] -> R². Negative when the predictions are worse than the test
+    beliefs' mean; None when the test beliefs do not vary.
+    E.g. beliefs (0, 1), (1, 0) predicted as (1, 0), (0, 1) -> 1 - 4 / 1 = -3."""
+    deviations = test_beliefs - test_beliefs.mean(axis=0)
+    total_sum_of_squares = (deviations**2).sum()
+    root_mean_square_deviation = np.sqrt(total_sum_of_squares / deviations.size)
+    if root_mean_square_deviation < CONSTANT_BELIEF_TOLERANCE:
+        return None
+    residual_sum_of_squares = ((test_beliefs - predictions) ** 2).sum()
+    return float(1 - residual_sum_of_squares / total_sum_of_squares)
+
+
+def samples_of(values: np.ndarray, sequences: np.ndarray, kept: np.ndarray | None) -> np.ndarray:
+    """values [sequence, position, coordinate] at the given sequences -> [sample, coordinate]; kept [sequence,
+    position] marks the samples to use (None: all)."""
+    samples = rearrange(values[sequences], "sequence position coordinate -> (sequence position) coordinate")
+    if kept is None:
+        return samples
+    return samples[rearrange(kept[sequences], "sequence position -> (sequence position)")]
+
+
+def least_squares_probe_r_squared(features: np.ndarray, beliefs: np.ndarray, fitting_sequences: np.ndarray,
+                                  test_sequences: np.ndarray, map_per_position: bool,
+                                  kept: np.ndarray | None = None) -> float | None:
+    """One least-squares map for all positions (the affine probe) or one for every position (the per-position probe).
+    Either way the test samples of all positions together give one R².
+
+    features [sequence, position, feature], beliefs [sequence, position, state]; kept [sequence, position]: only these
+    samples are fitted and scored (None: all).
+    E.g. 31 positions -> one map fitted on all of them, or 31 maps that each see one position."""
+    number_of_positions = features.shape[1]
+    if map_per_position:
+        positions_of_maps = [slice(position, position + 1) for position in range(number_of_positions)]
+    else:
+        positions_of_maps = [slice(0, number_of_positions)]
+    test_beliefs = []
+    test_predictions = []
+    for positions in positions_of_maps:
+        kept_here = None if kept is None else kept[:, positions]
+        fitting_features = samples_of(features[:, positions], fitting_sequences, kept_here)
+        test_features = samples_of(features[:, positions], test_sequences, kept_here)
+        if len(fitting_features) < 2 or len(test_features) == 0:
+            continue
+        fitting_beliefs = samples_of(beliefs[:, positions], fitting_sequences, kept_here)
+        feature_mean, belief_mean, weights = fit_affine_map(fitting_features, fitting_beliefs)
+        test_predictions.append(belief_mean + (test_features - feature_mean) @ weights)
+        test_beliefs.append(samples_of(beliefs[:, positions], test_sequences, kept_here))
+    return held_out_r_squared(np.concatenate(test_beliefs), np.concatenate(test_predictions))
+
+
+def affine_probe_grid(model: HookedTransformer, inputs: np.ndarray, beliefs: np.ndarray, first_round: int,
+                      device: str) -> np.ndarray:
+    """R² [generator that comes next, generator read] of the affine probe on the final-layer residual stream, one probe
+    for every class of positions. inputs [sequence, position] in the fixed order; beliefs [sequence, position,
+    generator, state]; positions from round first_round on."""
+    number_of_sequences, number_of_positions, number_of_generators, _ = beliefs.shape
+    fitting_sequences, test_sequences = split_sequences(number_of_sequences)
+    grid = np.empty((number_of_generators, number_of_generators))
+    for position_class in range(number_of_generators):
+        positions = positions_before(position_class, number_of_generators, first_round, number_of_positions)
+        features = activations(model, inputs, FINAL_RESIDUAL_STREAM, positions, device)
+        for generator in range(number_of_generators):
+            grid[position_class, generator] = least_squares_probe_r_squared(
+                features, beliefs[:, positions, generator], fitting_sequences, test_sequences, map_per_position=False)
+    return grid
+
+
+def reference_grid(reference_beliefs: np.ndarray, beliefs: np.ndarray, first_round: int) -> np.ndarray:
+    """R² [generator that comes next, generator read] of reference_beliefs taken as the prediction of beliefs (both
+    [sequence, position, generator, state]), without a fit, on the sequences and positions of affine_probe_grid."""
+    number_of_sequences, number_of_positions, number_of_generators, _ = beliefs.shape
+    _, test_sequences = split_sequences(number_of_sequences)
+    grid = np.empty((number_of_generators, number_of_generators))
+    for position_class in range(number_of_generators):
+        positions = positions_before(position_class, number_of_generators, first_round, number_of_positions)
+        for generator in range(number_of_generators):
+            test_beliefs = samples_of(beliefs[:, positions, generator], test_sequences, None)
+            predictions = samples_of(reference_beliefs[:, positions, generator], test_sequences, None)
+            grid[position_class, generator] = held_out_r_squared(test_beliefs, predictions)
+    return grid
+
+
+def shared_probe_test_mask(number_of_sequences: int) -> torch.Tensor:
+    """Artemy Kolchinsky's split [sequence]: True for the test sequences."""
+    return probing.split(number_of_sequences, PROBE_TEST_FRACTION, PROBE_SPLIT_SEED)
+
+
+def shared_probe_r_squared(features: np.ndarray, targets: dict[str, np.ndarray],
+                           is_test_sequence: torch.Tensor) -> dict[str, float | None]:
+    """Artemy Kolchinsky's probe: one ridge map for all positions, its penalty chosen per target by leaving out one
+    position at a time. features [sequence, position, feature], each target [sequence, position, coordinate];
+    returns the R² of every target."""
+    feature_tensor = torch.from_numpy(features)
+    target_tensors = {name: torch.from_numpy(target) for name, target in targets.items()}
+    all_targets = torch.cat(list(target_tensors.values()), dim=-1)
+    target_sizes = [target.shape[-1] for target in target_tensors.values()]
+    is_fitting_sequence = ~is_test_sequence
+    sequence_weights = torch.ones(int(is_fitting_sequence.sum()), dtype=torch.float64)
+    grams = probing.position_grams(feature_tensor[is_fitting_sequence], all_targets[is_fitting_sequence],
+                                   sequence_weights)
+    coefficients, _ = probing.fit_ridge_cv(grams, feature_tensor.shape[-1], target_sizes)
+    predictions = feature_tensor[is_test_sequence] @ coefficients[1:] + coefficients[0]
+    sample_weights = torch.ones(predictions.shape[0] * predictions.shape[1], dtype=torch.float64)
+    scores = {}
+    for (name, target), prediction in zip(target_tensors.items(), predictions.split(target_sizes, dim=-1)):
+        test_target = rearrange(target[is_test_sequence], "sequence position state -> (sequence position) state")
+        test_prediction = rearrange(prediction, "sequence position state -> (sequence position) state")
+        scores[name] = probing.weighted_r2(test_target, test_prediction, sample_weights)
+    return scores
+
+
+def directions_used(values: np.ndarray) -> int:
+    """values [sequence, position, coordinate] -> how many principal components hold 95% of their variance, after the
+    mean at every position is removed. E.g. points spread along one line -> 1."""
+    centred = values - values.mean(axis=0, keepdims=True)
+    samples = rearrange(centred, "sequence position coordinate -> (sequence position) coordinate")
+    eigenvalues = np.linalg.eigvalsh(samples.T @ samples)
+    largest_first = np.sort(eigenvalues)[::-1]
+    cumulative_share = np.cumsum(largest_first) / largest_first.sum()
+    return int(np.searchsorted(cumulative_share, VARIANCE_SHARE) + 1)

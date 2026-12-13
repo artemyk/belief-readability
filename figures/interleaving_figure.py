@@ -1,0 +1,106 @@
+"""Interleaving figure: (a) the setup, (b) belief readability for λ = 0, 0.03, 0.05, 0.1, (c) the null model at
+λ = 0.1, (d) the model trained on both λ = 0 and λ = 0.1 and told λ = 0.
+
+Reads interleaving_figure_data.json (made by extract_figure_data.py): held-out R² of the per-position probe, final
+layer, rows = the process that speaks next, columns = the process whose belief is read.
+Usage: python interleaving_figure.py [output.png]
+"""
+import json
+import sys
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import numpy as np
+from matplotlib.patches import FancyBboxPatch
+
+from paper_style import TEXT_WIDTH_IN, apply_style, save
+
+VIRIDIS = plt.get_cmap("viridis")
+TOKEN_COLOURS = {"x": "#f28b82", "y": "#f8a072", "z": "#fdc15f"}
+ROUNDS = [("x", "y", "z"), ("x", "y", "z"), ("y", "x", "z"), ("x", "y", "z")]  # round 3 is swapped
+
+
+def cell_text_colour(value):
+    return "white" if value < 0.6 else "black"
+
+
+def tag(ax, x, y, process):
+    """A small coloured label X, Y or Z, in data coordinates of a grid."""
+    ax.text(x, y, process.upper(), ha="center", va="center", fontsize=8,
+            bbox=dict(boxstyle="round,pad=0.25,rounding_size=0.15", fc=TOKEN_COLOURS[process], ec="none"), clip_on=False)
+
+
+def draw(panels):
+    W, H = TEXT_WIDTH_IN, 2.40
+    side, y0 = 0.725, 0.42  # inches: side of one 3 x 3 grid, bottom of the grids
+    xs = [0.47 + i * (side + 0.06) for i in range(4)]
+    xs.append(xs[-1] + side + 0.55)  # c: null model
+    xs.append(xs[-1] + side + 0.62)  # d: announced
+    colourbar_x = xs[-1] + side + 0.08
+    fig = plt.figure(figsize=(W, H))
+
+    def inches(x, y, w, h):
+        return [x / W, y / H, w / W, h / H]
+
+    # (a) setup: four rounds of tokens
+    top = y0 + side + 0.42
+    ax_setup = fig.add_axes(inches(0, top, W, H - top))
+    ax_setup.set_xlim(0, W)
+    ax_setup.set_ylim(0, H - top)
+    ax_setup.axis("off")
+    tw, tg, rg, tx0, ty, th = 0.4, 0.04, 0.3, 0.2, 0.3, 0.2
+    for r, order in enumerate(ROUNDS):
+        rx = tx0 + r * (3 * tw + 2 * tg + rg)
+        for j, process in enumerate(order):
+            x = rx + j * (tw + tg)
+            ax_setup.add_patch(FancyBboxPatch((x, ty), tw, th, boxstyle="round,pad=0,rounding_size=0.03",
+                                              fc=TOKEN_COLOURS[process], ec="none"))
+            ax_setup.text(x + tw / 2, ty + th / 2, f"${process}_{r + 1}$", ha="center", va="center", fontsize=10)
+        rw = 3 * tw + 2 * tg
+        ax_setup.plot([rx, rx, rx + rw, rx + rw], [ty + th + 0.05, ty + th + 0.09, ty + th + 0.09, ty + th + 0.05],
+                      color="#444444", lw=0.7)
+        ax_setup.text(rx + rw / 2, ty + th + 0.11, "round 3 (swapped)" if r == 2 else f"round {r + 1}",
+                      ha="center", va="bottom", fontsize=9)
+    ax_setup.text(rx + rw + 0.15, ty + th / 2, "…", ha="left", va="center", fontsize=10)
+    ax_setup.text(tx0, ty - 0.06, "Each round: order X, Y, Z with probability $1-\\lambda$; "
+                  "each of the 5 other orders with probability $\\lambda/5$.", ha="left", va="top", fontsize=9)
+    ax_setup.text(0.02, ty + th / 2, "a", ha="left", va="center", fontsize=11, fontweight="bold")
+
+    # (b)-(d) grids
+    axes = []
+    for i, (panel, x) in enumerate(zip(panels, xs)):
+        grid = np.array(panel["grid"])
+        ax = fig.add_axes(inches(x, y0, side, side))
+        axes.append(ax)
+        image = ax.imshow(grid, cmap=VIRIDIS, vmin=0, vmax=1)
+        for r in range(3):
+            for c in range(3):
+                ax.text(c, r, f"{grid[r, c]:.2f}", ha="center", va="center", fontsize=8, color=cell_text_colour(grid[r, c]))
+        ax.set_xticks([])
+        ax.set_yticks([])
+        for spine in ax.spines.values():
+            spine.set_visible(False)
+        ax.text(1, -0.68, panel["title"], ha="center", va="bottom", fontsize=10)
+        for k, process in enumerate("xyz"):
+            tag(ax, k, 2.95, process)
+        ax.text(1, 3.4, "belief of", ha="center", va="top", fontsize=10)
+        if i in (0, 4, 5):
+            for k, process in enumerate("xyz"):
+                tag(ax, -0.95, k, process)
+        if i == 0:
+            ax.text(-1.75, 1, "next to speak", ha="center", va="center", rotation=90, fontsize=10)
+    for i, letter in ((0, "b"), (4, "c"), (5, "d")):
+        axes[i].text(-2.3 if i == 0 else -1.6, -0.68, letter, ha="left", va="bottom", fontsize=11, fontweight="bold")
+    colourbar_axes = fig.add_axes(inches(colourbar_x, y0, 0.09, side))
+    colourbar = fig.colorbar(image, cax=colourbar_axes, ticks=[0, 0.5, 1])
+    colourbar.ax.set_yticklabels(["0.0", "0.5", "1.0"])
+    colourbar.set_label("belief $R^2$", fontsize=10)
+    colourbar.outline.set_visible(False)
+    return fig
+
+
+if __name__ == "__main__":
+    apply_style()
+    data = json.loads((Path(__file__).parent / "interleaving_figure_data.json").read_text())
+    figure = draw(data["panels"])
+    save(figure, sys.argv[1] if len(sys.argv) > 1 else "interleaving_figure.png")
