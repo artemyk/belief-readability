@@ -4,7 +4,7 @@ Sources: the readouts that the experiments write, in the same folders as in `res
     interleaving/<schedule>/<model>/step_<last step>.json    per-position-probe R² of the trained models
     dice/<model>.json                                        belief R² and directions of the trained models
     null_model/interleaving.json, null_model/dice.json       the null model, covariance rule, 5 seeds
-The paper's readouts are in figures/readouts.
+The saved readouts are in figures/readouts.
 
 Usage: python figures/extract_figure_data.py [folder of the readouts, e.g. results]
 Writes interleaving_figure_data.json and dice_figure_data.json next to this script.

@@ -8,7 +8,7 @@ with Mess3(x, α) as in processes/mess3.py: move with x, then emit with α. So w
 neighbour's output, and every output also tells something about the next agent's step.
 
 Tokens: agent s shows its output y as token 3 s + y (0-11); every sequence starts with token 12. (The vocabulary has
-16 tokens because the paper's run reserved 13-15 for other values of λ; they never occur here.) 1 + 4 × 40 = 161
+16 tokens because the trained model reserved 13-15 for other values of λ; they never occur here.) 1 + 4 × 40 = 161
 tokens; the model reads tokens 0-159 and predicts tokens 1-160. The four states start independent and uniform; A's
 input in the first round is uniform and not shown.
 

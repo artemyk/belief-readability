@@ -1,4 +1,4 @@
-"""Matplotlib settings shared by the paper's figures: serif STIX text, sizes 10/9/8 pt, 400 dpi.
+"""Matplotlib settings shared by the figures: serif STIX text, sizes 10/9/8 pt, 400 dpi.
 
 Figures are drawn at the ICML text width (6.75 in) and saved with a tight bounding box.
 """

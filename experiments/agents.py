@@ -1,4 +1,4 @@
-"""A ring of four agents that read each other's outputs (appendix).
+"""A ring of four agents that read each other's outputs.
 
     uv run python -m experiments.agents train
     uv run python -m experiments.agents readout

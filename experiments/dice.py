@@ -71,7 +71,7 @@ from belief_readability.training import (
     transformer_config,
 )
 
-# Part of the seeds of a process's training, evaluation and readout sequences. The numbers are those of the paper's runs.
+# Part of the seeds of a process's training, evaluation and readout sequences, as used for the saved readouts.
 SEED_OF_DICE_COUNT = {
     2: 1, 4: 2, 5: 3, 6: 4, 7: 5, 8: 6, 9: 7, 10: 8, 20: 9, 50: 10, INFINITELY_MANY: 11, 100: 12, 200: 13, 500: 14,
     1000: 15,

@@ -1,4 +1,4 @@
-"""The Mess3 control (appendix): the interleaving experiment with three Mess3 speakers instead of MRRXOR generators.
+"""The Mess3 control: the interleaving experiment with three Mess3 speakers instead of MRRXOR generators.
 
     uv run python -m experiments.mess3 train lambda-0
     uv run python -m experiments.mess3 train lambda-0.1-per-round

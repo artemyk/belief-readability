@@ -1,4 +1,4 @@
-"""Appendix on the interleaving process: widths, rotary against learned positions, six generators, and the readout over
+"""Tables on the interleaving process: widths, rotary against learned positions, six generators, and the readout over
 training, from the readouts of experiments/interleaving.py (run it without --last for the readout over training).
 
 Every number is the mean R² of a group of cells (generator that comes next, generator read), shared probe:

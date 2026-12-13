@@ -1,7 +1,7 @@
 [project]
 name = "belief-readability"
 version = "0.1.0"
-description = "Code for our paper on how readable beliefs are in the residual stream of transformers"
+description = "How readable exact Bayesian beliefs are in the residual stream of transformers"
 readme = "README.md"
 requires-python = "==3.13.*"
 # The versions the results were computed and checked with.

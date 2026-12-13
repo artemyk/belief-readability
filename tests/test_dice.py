@@ -103,7 +103,7 @@ def test_the_first_dice_do_not_depend_on_the_size_of_the_pool():
 
 
 def test_seeds_and_models():
-    """The seeds are those of the paper's runs; changing one changes every sequence of that process."""
+    """The seeds are those of the saved readouts; changing one changes every sequence of that process."""
     assert len(set(SEED_OF_DICE_COUNT.values())) == len(SEED_OF_DICE_COUNT) == 15
     assert SEED_OF_DICE_COUNT[4] == 2 and SEED_OF_DICE_COUNT[INFINITELY_MANY] == 11 and SEED_OF_DICE_COUNT[1000] == 15
     assert len({condition.name for condition in all_conditions()}) == 21

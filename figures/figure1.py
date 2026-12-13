@@ -1,4 +1,4 @@
-"""Figure 1: schematic of the paper's one-line claim, drawn as a sentence across four panels.
+"""Schematic of the main claim, drawn as a sentence across four panels.
 
 The schematic uses three readability levels, chosen to match the measured held-out R² in the result figures:
 readable (few dice; the process that speaks next), partly readable (many dice; the other processes when the order

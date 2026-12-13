@@ -1,7 +1,5 @@
 # Learned attention (exploratory)
 
-**Exploratory: these runs are not part of the paper's main results.**
-
 Question: how much belief readability does a random network get if only its attention weights are learned? Attention is one
 matrix α, the same for every sequence and in every layer, so it cannot depend on the tokens. Trained are α, the token
 embedding and the output layer; everything else stays random (`network.py`). References: α from the null model's covariance
