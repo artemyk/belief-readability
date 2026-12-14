@@ -3,10 +3,12 @@
 import json
 from dataclasses import replace
 
+import pytest
 import torch
 
 from belief_readability import training
 from belief_readability.training import Schedule
+from experiments import interleaving
 from experiments.interleaving import Condition, task_of
 
 TINY_SCHEDULE = Schedule(steps=6, cooldown_steps=2, evaluation_steps=[0, 6], snapshot_steps=[0, 6])
@@ -46,3 +48,44 @@ def test_training_stops_at_the_first_good_enough_evaluation(tmp_path):
     assert "below" in finished["reason"]
     loaded = training.load_model(task.model_config, task.run_directory / "checkpoints", 2, "cpu")
     assert loaded.cfg.d_model == 64
+
+
+@pytest.mark.parametrize("rotary", [False, True])
+def test_fast_forward_matches_transformer_lens_logits_and_gradients(rotary):
+    # Double precision avoids comparing different ReLU branches at nearly zero preactivations.
+    config = Condition(3, None, width=32, rotary_positions=rotary).model_config
+    model = training.new_model({**config, "dtype": torch.float64}, "cpu")
+    tokens = torch.randint(0, 8, (5, 16))
+    targets = torch.randint(0, 6, (5, 16))
+    reference = model(tokens)
+    fast = training.fast_logits(model, tokens)
+    torch.testing.assert_close(fast, reference, rtol=1e-10, atol=1e-12)
+
+    def gradients(logits):
+        loss = torch.nn.functional.cross_entropy(logits.flatten(0, 1), targets.flatten())
+        return torch.autograd.grad(loss, tuple(model.parameters()))
+
+    torch.testing.assert_close(gradients(fast), gradients(reference), rtol=1e-10, atol=1e-12)
+
+
+@pytest.mark.parametrize("flags, fast", [([], True), (["--no-fast"], False)])
+def test_interleaving_training_saves_transformer_lens_weights(tmp_path, monkeypatch, flags, fast):
+    # Trace the full graph without requiring a platform compiler in the test suite.
+    compile_model = torch.compile
+    monkeypatch.setattr(torch, "compile", lambda fn, **kw: compile_model(fn, backend="eager", **kw))
+    task = tiny_task(tmp_path, Schedule(2, 1, [0, 2], [2]))
+    monkeypatch.setattr(interleaving, "task_of", lambda schedule, condition: task)
+    monkeypatch.setattr(interleaving, "choose_device", lambda: "cpu")
+    monkeypatch.setattr("sys.argv", ["interleaving", "train", "big-run", "n3-lambda-0.1-width-64-rope", *flags])
+    interleaving.main()
+
+    config = json.loads((task.run_directory / "config.json").read_text())
+    assert config["fast"] is fast
+    assert config["optimizer_defaults"]["fused"] is (True if fast else None)
+    initial = training.load_model(task.model_config, task.run_directory / "checkpoints", 0, "cpu")
+    final = training.load_model(task.model_config, task.run_directory / "checkpoints", 2, "cpu")
+    snapshot = training.load_model(task.model_config, task.run_directory / "snapshots", 2, "cpu")
+    assert not torch.equal(initial.W_E, final.W_E)
+    torch.testing.assert_close(snapshot.W_E, final.W_E.half().float(), rtol=0, atol=0)
+    measured = training.excess_loss(final, task.evaluation_inputs, task.evaluation_exact, "cpu")
+    assert measured == pytest.approx(training.excess_losses_of(task.run_directory)[2])

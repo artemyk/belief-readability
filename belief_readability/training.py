@@ -104,8 +104,52 @@ def new_model(model_config: dict, device: str) -> HookedTransformer:
     return HookedTransformer(HookedTransformerConfig(**model_config, device=device))
 
 
-def new_optimizer(model: HookedTransformer) -> torch.optim.AdamW:
-    return torch.optim.AdamW(model.parameters(), lr=LEARNING_RATE)
+def new_optimizer(model: HookedTransformer, *, fast: bool = False) -> torch.optim.AdamW:
+    return torch.optim.AdamW(model.parameters(), lr=LEARNING_RATE, fused=True if fast else None)
+
+
+def fast_logits(model: HookedTransformer, inputs: torch.Tensor) -> torch.Tensor:
+    """Hook-free forward for the causal pre-LN ReLU models built by transformer_config.
+
+    Use the original TransformerLens parameters and rotary buffers so the optimizer, evaluation and checkpoint
+    code all operate on one model. Only the training forward is compiled.
+    """
+    cfg = model.cfg
+    if (cfg.normalization_type != "LN" or cfg.act_fn != "relu" or cfg.attention_dir != "causal"
+            or cfg.positional_embedding_type not in ("standard", "rotary")
+            or (cfg.positional_embedding_type == "rotary" and (cfg.rotary_adjacent_pairs or cfg.rotary_dim != cfg.d_head))):
+        raise ValueError("Fast training requires the interleaving model's pre-LN, ReLU and positional conventions")
+    length = inputs.shape[1]
+    residual = functional.embedding(inputs, model.embed.W_E)
+    if cfg.positional_embedding_type == "standard":
+        residual = residual + model.pos_embed.W_pos[:length]
+
+    def normalize(x, layer):
+        return functional.layer_norm(x, (cfg.d_model,), layer.w, layer.b, cfg.eps)
+
+    for block in model.blocks:
+        attention = block.attn
+        x = normalize(residual, block.ln1)
+        # TransformerLens indexes Q, K, V by [head, input feature, head feature].
+        weights = torch.cat((attention.W_Q, attention.W_K, attention.W_V)).transpose(0, 1).flatten(1)
+        biases = torch.cat((attention.b_Q, attention.b_K, attention.b_V)).flatten()
+        qkv = functional.linear(x, weights.T, biases)
+        q, k, v = qkv.view(*x.shape[:2], 3, cfg.n_heads, cfg.d_head).transpose(1, 3).unbind(2)
+        if cfg.positional_embedding_type == "rotary":
+            cos = attention.rotary_cos[:length]
+            sin = attention.rotary_sin[:length]
+            q1, q2 = q.chunk(2, dim=-1)
+            k1, k2 = k.chunk(2, dim=-1)
+            q = q * cos + torch.cat((-q2, q1), dim=-1) * sin
+            k = k * cos + torch.cat((-k2, k1), dim=-1) * sin
+        z = functional.scaled_dot_product_attention(q, k, v, is_causal=True)
+        output = functional.linear(z.transpose(1, 2).flatten(2), attention.W_O.flatten(0, 1).T, attention.b_O)
+        residual = residual + output
+        x = normalize(residual, block.ln2)
+        mlp = block.mlp
+        hidden = functional.relu(functional.linear(x, mlp.W_in.T, mlp.b_in))
+        residual = residual + functional.linear(hidden, mlp.W_out.T, mlp.b_out)
+    return functional.linear(normalize(residual, model.ln_final), model.unembed.W_U.T, model.unembed.b_U)
 
 
 def excess_loss(model: Callable[[torch.Tensor], torch.Tensor], inputs: np.ndarray, exact: np.ndarray,
@@ -139,8 +183,8 @@ def update_weights(model: Callable[[torch.Tensor], torch.Tensor], optimizer: tor
     return loss.detach()
 
 
-def training_step(model: HookedTransformer, optimizer: torch.optim.Optimizer, task: TrainingTask, step: int,
-                  device: str) -> torch.Tensor:
+def training_step(model: Callable[[torch.Tensor], torch.Tensor], optimizer: torch.optim.Optimizer, task: TrainingTask,
+                  step: int, device: str) -> torch.Tensor:
     """Step `step` of a task: its batch, at its learning rate. Returns the batch's loss."""
     return update_weights(model, optimizer, learning_rate_at(step, task.schedule), task.batch(step), device)
 
@@ -154,17 +198,18 @@ def save_checkpoint(run_directory: Path, step: int, model: HookedTransformer) ->
     torch.save({"step": step, "model": model.state_dict()}, run_directory / "checkpoints" / f"step_{step:06d}.pt")
 
 
-def train(task: TrainingTask, device: str) -> None:
+def train(task: TrainingTask, device: str, *, fast: bool = False) -> None:
     """Train the task's model from scratch. Refuses to write into a run folder that already exists."""
     schedule = task.schedule
     run_directory = task.run_directory
     model = new_model(task.model_config, device)
-    optimizer = new_optimizer(model)
+    optimizer = new_optimizer(model, fast=fast)
+    forward = torch.compile(lambda inputs: fast_logits(model, inputs), fullgraph=True) if fast else model
     (run_directory / "snapshots").mkdir(parents=True, exist_ok=False)
     (run_directory / "checkpoints").mkdir()
     config = {**task.description, "seed": SEED, "batch_size": BATCH_SIZE, "learning_rate": LEARNING_RATE,
               "optimizer": "AdamW", "optimizer_defaults": optimizer.defaults, "model": task.model_config,
-              "schedule": vars(schedule)}
+              "schedule": vars(schedule), "fast": fast}
     (run_directory / "config.json").write_text(json.dumps(config, indent=2, default=str))
     start_time = time.perf_counter()
     reason = f"reached {schedule.steps} steps"
@@ -172,7 +217,7 @@ def train(task: TrainingTask, device: str) -> None:
         for step in range(schedule.steps + 1):
             record = {"step": step}
             if step > 0:
-                loss = training_step(model, optimizer, task, step, device)
+                loss = training_step(forward, optimizer, task, step, device)
                 if step % LOSS_INTERVAL == 0:
                     record["loss"] = float(loss)
             if step in schedule.evaluation_steps:

@@ -31,12 +31,14 @@ FORWARD_CHUNK = 500  # sequences per forward pass
 Hooks = list[tuple[str, Callable]]  # (name of a TransformerLens hook, function)
 
 
-def activations(model: HookedTransformer, inputs: np.ndarray, hook_name: str, positions: np.ndarray, device: str,
-                hooks_of_sequences: Callable[[slice], Hooks] | None = None) -> np.ndarray:
-    """The activation `hook_name` at `positions`: [sequence, position, feature], float64. inputs [sequence, position].
+def activations(model: HookedTransformer, inputs: np.ndarray, hook_name: str, positions: np.ndarray | slice, device: str,
+                hooks_of_sequences: Callable[[slice], Hooks] | None = None, *, dtype=np.float64) -> np.ndarray:
+    """The activation `hook_name` at `positions`: [sequence, position, feature]. inputs [sequence, position].
+    Store all positions in float32 when several probes reuse them, converting each subset to float64 before fitting.
     hooks_of_sequences(slice of the sequences) -> the TransformerLens hooks to run those sequences with (the null model
     replaces its attention and adds its injection this way); None for the model as it is."""
-    chunks = []
+    if not len(inputs):
+        raise ValueError("At least one input sequence is required")
     with torch.no_grad():
         for start in range(0, len(inputs), FORWARD_CHUNK):
             sequences = slice(start, start + FORWARD_CHUNK)
@@ -44,8 +46,11 @@ def activations(model: HookedTransformer, inputs: np.ndarray, hook_name: str, po
             with model.hooks(fwd_hooks=forward_hooks):
                 _, cache = model.run_with_cache(torch.tensor(inputs[sequences], device=device),
                                                 names_filter=hook_name)
-            chunks.append(cache[hook_name][:, positions].cpu().double().numpy())
-    return np.concatenate(chunks)
+            chunk = cache[hook_name][:, positions].cpu().numpy()
+            if start == 0:
+                output = np.empty((len(inputs), *chunk.shape[1:]), dtype=dtype)
+            output[sequences] = chunk
+    return output
 
 
 def positions_before(generator: int, number_of_generators: int, first_round: int,
@@ -105,11 +110,10 @@ def samples_of(values: np.ndarray, sequences: np.ndarray, kept: np.ndarray | Non
     return samples[rearrange(kept[sequences], "sequence position -> (sequence position)")]
 
 
-def least_squares_probe_r_squared(features: np.ndarray, beliefs: np.ndarray, fitting_sequences: np.ndarray,
-                                  test_sequences: np.ndarray, map_per_position: bool,
-                                  kept: np.ndarray | None = None) -> float | None:
-    """One least-squares map for all positions (the affine probe) or one for every position (the per-position probe).
-    Either way the test samples of all positions together give one R².
+def least_squares_predictions(features: np.ndarray, beliefs: np.ndarray, fitting_sequences: np.ndarray,
+                              test_sequences: np.ndarray, map_per_position: bool,
+                              kept: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """Return held-out targets and predictions, pooled over positions. Fit one map or one map per position.
 
     features [sequence, position, feature], beliefs [sequence, position, state]; kept [sequence, position]: only these
     samples are fitted and scored (None: all).
@@ -131,7 +135,15 @@ def least_squares_probe_r_squared(features: np.ndarray, beliefs: np.ndarray, fit
         feature_mean, belief_mean, weights = fit_affine_map(fitting_features, fitting_beliefs)
         test_predictions.append(belief_mean + (test_features - feature_mean) @ weights)
         test_beliefs.append(samples_of(beliefs[:, positions], test_sequences, kept_here))
-    return held_out_r_squared(np.concatenate(test_beliefs), np.concatenate(test_predictions))
+    return np.concatenate(test_beliefs), np.concatenate(test_predictions)
+
+
+def least_squares_probe_r_squared(features: np.ndarray, beliefs: np.ndarray, fitting_sequences: np.ndarray,
+                                  test_sequences: np.ndarray, map_per_position: bool,
+                                  kept: np.ndarray | None = None) -> float | None:
+    targets, predictions = least_squares_predictions(features, beliefs, fitting_sequences, test_sequences,
+                                                      map_per_position, kept)
+    return held_out_r_squared(targets, predictions)
 
 
 def affine_probe_grid(model: HookedTransformer, inputs: np.ndarray, beliefs: np.ndarray, first_round: int,
