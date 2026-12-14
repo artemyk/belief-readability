@@ -42,6 +42,7 @@ SEEDS = [0, 1, 2, 3, 4]  # of the random network; the injection matrices use 100
 INJECTION_SEED_OFFSET = 1000
 
 NextTokenFunction = Callable[[np.ndarray], np.ndarray]
+AlternativePrediction = Callable[[np.ndarray, int, np.ndarray], np.ndarray]
 
 
 def centred_log_prediction(probabilities: np.ndarray) -> np.ndarray:
@@ -99,12 +100,13 @@ def probability_log_probability_covariance(letter_weights: np.ndarray, letter_pr
 
 
 def covariance_attention(histories: np.ndarray, next_token_of: NextTokenFunction,
-                         alternatives: np.ndarray) -> np.ndarray:
+                         alternatives: np.ndarray, after_change: AlternativePrediction | None = None) -> np.ndarray:
     """alpha[m, n] of the covariance rule, generalised by us to more than two letters.
 
     histories [history, position]: model inputs; next_token_of(inputs) -> the exact next-token distribution [history,
     position, vocabulary]; alternatives [token, a] as alternatives_by_generator gives them. The first input token has
-    no alternatives and gets no weight.
+    no alternatives and gets no weight. If supplied, after_change(modified, position, base) reuses the original
+    predictions to compute next_token_of(modified) after changing a single input.
 
     For every position m: each letter of the hidden token's generator is put in its place; the probability of the
     changed history up to n gives the letter's posterior weight, the exact next-token distribution at n its prediction.
@@ -126,7 +128,7 @@ def covariance_attention(histories: np.ndarray, next_token_of: NextTokenFunction
         for alternative in range(alternatives.shape[1]):
             modified = histories.copy()
             modified[:, position] = alternatives[token, alternative]
-            predictions = next_token_of(modified)
+            predictions = next_token_of(modified) if after_change is None else after_change(modified, position, base)
             letter_predictions.append(predictions)
             letter_log_probabilities.append(log_prefix_probabilities(modified, predictions))
         stacked_log_probabilities = np.stack(letter_log_probabilities)  # [letter, history, n]
@@ -200,9 +202,10 @@ class NullModel:
         hooks = null_model.hooks(network, seed, null_model.predictions(inputs), device)
         activations(network, inputs, hook_name, positions, device, hooks)"""
 
-    def __init__(self, histories: np.ndarray, next_token_of: NextTokenFunction, alternatives: np.ndarray):
+    def __init__(self, histories: np.ndarray, next_token_of: NextTokenFunction, alternatives: np.ndarray,
+                 after_change: AlternativePrediction | None = None):
         self.next_token_of = next_token_of
-        self.attention = covariance_attention(histories, next_token_of, alternatives)  # [key, query]
+        self.attention = covariance_attention(histories, next_token_of, alternatives, after_change)  # [key, query]
         self.history_predictions = self.predictions(histories)
 
     def predictions(self, inputs: np.ndarray) -> np.ndarray:

@@ -37,6 +37,21 @@ Train a model, read it out, and read out the null model:
 `uv run python -m experiments.dice list` prints all models; the other experiments have similar commands. Models are
 written to `runs`, readouts to `results`. Trained models are not included; the long interleaving runs take hours on a GPU.
 
+Interleaving training uses a compiled PyTorch forward pass with scaled dot-product attention and fused AdamW by
+default. The first update includes compilation time. Pass `--no-fast` to use the original TransformerLens training
+path, for example on a machine without a supported compiler.
+
+    uv run python -m experiments.interleaving train big-run n3-lambda-0.1-width-128-rope
+    BELIEF_READABILITY_RUNS=runs/reference uv run python -m experiments.interleaving train big-run n3-lambda-0.1-width-128-rope --no-fast
+
+Both paths use the same initial parameters, seeded batches, learning-rate schedule and checkpoint format.
+Rounding can change the training trajectory. The run's `config.json` records the choice. The second command
+uses a separate directory so you can run both examples without a conflict.
+
+Interleaving readout collects activations once per model and input set. Both probes reuse them. At each position
+the least-squares fit solves for all generators together and scores each generator separately. The null model
+reuses the unchanged prefixes and re-filters only the affected generator after a bit flip.
+
 The figures are drawn from the saved readouts in `figures/readouts`, so they need no training:
 
     uv run python figures/interleaving_figure.py
